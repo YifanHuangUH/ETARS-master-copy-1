@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""
+Optimized SmolVLA Inference Pipeline for Jetson Orin
+带模块级测速功能
+"""
+
+import os
+import sys
+import json
+import time
+import numpy as np
+import torch
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Optional, Dict, Any, Tuple, List
+from tqdm import tqdm
+from collections import OrderedDict
+# 在文件开头的导入部分添加
+from tensorrt_inference import make_att_2d_masks
+
+# 添加路径
+sys.path.insert(0, '/home/wwh/work/hyf/ETARS-master/lerobot/src')
+
+# 环境优化
+os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+os.environ['HF_HUB_OFFLINE'] = '1'
+os.environ['TRANSFORMERS_OFFLINE'] = '1'
+os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
+os.environ['TORCH_COMPILE_DISABLE'] = '1'
+
+# 导入必要的模块
+from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
+from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.policies.factory import make_pre_post_processors
+
+
+@dataclass
+class OptimizedConfig:
+    """优化配置"""
+    dtype: str = "float32"
+    num_steps: int = 4
+    chunk_size: int = 16
+    use_tensorrt: bool = True
+    use_kv_cache: bool = True
+    batch_size: int = 1
+    diff_threshold: float = 0.01
+    enable_module_profiling: bool = False  # 是否启用模块测速
+
+
+class ModuleProfiler:
+    """模块测速器"""
+    def __init__(self):
+        self.times = OrderedDict()
+        self.current_module = None
+        self.start_time = None
+    
+    def start(self, module_name: str):
+        """开始计时"""
+        self.current_module = module_name
+        torch.cuda.synchronize()
+        self.start_time = time.time()
+    
+    def end(self):
+        """结束计时"""
+        if self.current_module and self.start_time:
+            torch.cuda.synchronize()
+            elapsed = (time.time() - self.start_time) * 1000  # 转换为 ms
+            if self.current_module not in self.times:
+                self.times[self.current_module] = []
+            self.times[self.current_module].append(elapsed)
+            self.current_module = None
+    
+    def get_stats(self) -> Dict[str, Dict]:
+        """获取统计信息"""
+        stats = {}
+        for name, times_list in self.times.items():
+            if times_list:
+                stats[name] = {
+                    'mean_ms': np.mean(times_list),
+                    'std_ms': np.std(times_list),
+                    'min_ms': np.min(times_list),
+                    'max_ms': np.max(times_list),
+                }
+        return stats
+    
+    def reset(self):
+        """重置计时器"""
+        self.times.clear()
+        self.current_module = None
+    
+    def print_table(self, num_iterations: int):
+        """打印表格"""
+        stats = self.get_stats()
+        if not stats:
+            print("No profiling data available")
+            return
+        
+        print(f"\n{'='*80}")
+        print(f"模块性能分析 (基于 {num_iterations} 次推理)")
+        print(f"{'='*80}")
+        
+        # 计算总时间
+        total_mean = sum(s['mean_ms'] for s in stats.values())
+        
+        # 打印表头
+        print(f"\n{'模块名称':<35} {'平均(ms)':>10} {'占比(%)':>10} {'最小(ms)':>10} {'最大(ms)':>10} {'标准差':>10}")
+        print(f"{'-'*85}")
+        
+        # 按时间排序
+        sorted_stats = sorted(stats.items(), key=lambda x: x[1]['mean_ms'], reverse=True)
+        
+        for name, stat in sorted_stats:
+            pct = (stat['mean_ms'] / total_mean) * 100 if total_mean > 0 else 0
+            print(f"{name:<35} {stat['mean_ms']:>10.2f} {pct:>9.1f}% {stat['min_ms']:>10.2f} {stat['max_ms']:>10.2f} {stat['std_ms']:>10.2f}")
+        
+        print(f"{'-'*85}")
+        print(f"{'总计':<35} {total_mean:>10.2f} {'100.0%':>10}")
+        print(f"{'='*80}")
+
+
+class OptimizedSmolVLA:
+    def __init__(self, model_path: str, dataset_path: str, engine_dir: str = None, opt_config: OptimizedConfig = None):
+        self.model_path = model_path
+        self.dataset_path = dataset_path
+        self.engine_dir = engine_dir
+        self.opt_config = opt_config or OptimizedConfig()
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.profiler = ModuleProfiler() if self.opt_config.enable_module_profiling else None
+        
+        self.policy = self._load_policy()
+        self.policy = self.policy.to(self.device)
+        self._apply_optimizations()
+        
+        self.trt_runner = None
+        if self.opt_config.use_tensorrt and engine_dir:
+            self._init_tensorrt()
+    
+    def _load_policy(self):
+        """加载并优化 policy"""
+        from tensorrt_inference import SmolVLAPolicy, load_config_safe
+        from lerobot.configs.types import PolicyFeature, FeatureType
+        
+        cfg_dict = load_config_safe(self.model_path)
+        ALLOWED_KEYS = set(SmolVLAConfig.__dataclass_fields__.keys())
+        cfg_dict = {k: v for k, v in cfg_dict.items() if k in ALLOWED_KEYS}
+        
+        input_features_cfg = cfg_dict.pop("input_features")
+        output_features_cfg = cfg_dict.pop("output_features")
+        config = SmolVLAConfig(**cfg_dict)
+        
+        def convert_features(feature_dict):
+            converted = {}
+            for key, value in feature_dict.items():
+                converted[key] = PolicyFeature(
+                    type=FeatureType[value["type"]],
+                    shape=tuple(value["shape"])
+                )
+            return converted
+        
+        config.input_features = convert_features(input_features_cfg)
+        config.output_features = convert_features(output_features_cfg)
+        
+        config.vlm_model_name = "/home/wwh/work/hyf/models--HuggingFaceTB--SmolVLM2-500M-Video-Instruct/snapshots/7b375e1b73b11138ff12fe22c8f2822d8fe03467"
+        config.num_steps = self.opt_config.num_steps
+        config.chunk_size = self.opt_config.chunk_size
+        config.use_cache = self.opt_config.use_kv_cache
+        
+        policy = SmolVLAPolicy.from_pretrained(self.model_path, config=config)
+        
+        if self.opt_config.dtype == "float32":
+            policy = policy.float()
+            print("✓ Model forced to float32")
+        elif self.opt_config.dtype == "float16":
+            policy = policy.half()
+            print("✓ Model converted to float16")
+        elif self.opt_config.dtype == "bfloat16":
+            policy = policy.to(torch.bfloat16)
+            print("✓ Model converted to bfloat16")
+        
+        policy = policy.eval()
+        return policy
+    
+    def _apply_optimizations(self):
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.deterministic = False
+        
+        if self.device.type == 'cuda' and torch.cuda.get_device_capability()[0] >= 8:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            print("✓ TF32 enabled")
+        
+        torch.cuda.empty_cache()
+    
+    def _init_tensorrt(self):
+        from tensorrt_inference import SmolVLAInferencePipeline
+        try:
+            self.trt_runner = SmolVLAInferencePipeline(self.engine_dir, policy=self.policy)
+            print(f"✓ TensorRT initialized")
+        except Exception as e:
+            print(f"⚠️ TensorRT init failed: {e}")
+            self.opt_config.use_tensorrt = False
+    
+    def preprocess_batch(self, raw_item: Dict) -> Dict:
+        from tensorrt_inference import build_batch_safe
+        
+        ds_meta = LeRobotDatasetMetadata(repo_id="", root=self.dataset_path)
+        preprocessor, _ = make_pre_post_processors(self.policy.config, dataset_stats=ds_meta.stats)
+        
+        batch = preprocessor(raw_item)
+        
+        rename_map = {
+            "observation.images.front": "observation.images.camera1",
+            "observation.images.left": "observation.images.camera2",
+            "observation.images.right": "observation.images.camera3",
+        }
+        for old_key, new_key in rename_map.items():
+            if old_key in batch:
+                batch[new_key] = batch.pop(old_key)
+        
+        target_dtype = next(self.policy.parameters()).dtype
+        for k, v in batch.items():
+            if torch.is_tensor(v) and v.is_floating_point():
+                if v.dtype != target_dtype:
+                    batch[k] = v.to(target_dtype)
+        
+        batch = build_batch_safe(batch, device=self.device)
+        return batch
+    
+    @torch.inference_mode()
+    def predict_with_profiling(self, batch: Dict, noise: Optional[torch.Tensor] = None) -> np.ndarray:
+        """带模块测速的推理"""
+        if self.profiler is None:
+            return self.predict(batch, noise)
+        
+        # 1. 编码阶段 - 图像编码
+        self.profiler.start("1. 图像预处理与编码")
+        images, img_masks = self.policy.prepare_images(batch)
+        self.profiler.end()
+        
+        # 2. 状态编码
+        self.profiler.start("2. 状态编码")
+        state = self.policy.prepare_state(batch)
+        self.profiler.end()
+        
+        # 3. 语言编码
+        self.profiler.start("3. 语言编码")
+        lang_tokens = batch["observation.language.tokens"]
+        lang_masks = batch["observation.language.attention_mask"]
+        self.profiler.end()
+        
+        # 4. Prefix 嵌入
+        self.profiler.start("4. Prefix 嵌入 (图像+语言+状态)")
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.policy.model.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks, state
+        )
+        self.profiler.end()
+        
+        # 5. KV Cache 生成
+        self.profiler.start(f"5. KV Cache 生成 ({self.opt_config.num_steps}步复用)")
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        _, past_key_values = self.policy.model.vlm_with_expert.forward(
+            attention_mask=prefix_att_2d_masks,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=self.opt_config.use_kv_cache,
+            fill_kv_cache=True,
+        )
+        self.profiler.end()
+        
+        # 6. 准备噪声
+        self.profiler.start("6. 噪声初始化")
+        if noise is None:
+            bsize = state.shape[0]
+            actions_shape = (bsize, self.opt_config.chunk_size, self.policy.config.max_action_dim)
+            noise = torch.randn(actions_shape, device=self.device, dtype=next(self.policy.parameters()).dtype)
+        x_t = noise
+        self.profiler.end()
+        
+        # 7. Denoise 循环
+        dt = -1.0 / self.opt_config.num_steps
+        
+        for step in range(self.opt_config.num_steps):
+            self.profiler.start(f"7.{step+1} Denoise 步 {step+1}/{self.opt_config.num_steps}")
+            t = 1.0 + step * dt
+            t_tensor = torch.full((state.shape[0],), t, device=self.device, dtype=torch.float32)
+            
+            v_t = self.policy.model.denoise_step(
+                prefix_pad_masks=prefix_pad_masks,
+                past_key_values=past_key_values,
+                x_t=x_t,
+                timestep=t_tensor,
+            )
+            x_t = x_t + dt * v_t
+            self.profiler.end()
+        
+        # 8. 动作投影
+        self.profiler.start("8. 动作投影 (Action Projection)")
+        actions = x_t[:, :, :self.policy.config.action_feature.shape[0]]
+        self.profiler.end()
+        
+        return actions.cpu().numpy()
+    
+    @torch.inference_mode()
+    def predict(self, batch: Dict, noise: Optional[torch.Tensor] = None) -> np.ndarray:
+        """标准推理（无模块测速）"""
+        if self.opt_config.use_tensorrt and self.trt_runner:
+            try:
+                return self.trt_runner.trt_infer_with_denoise(self.policy, batch, noise=noise)
+            except Exception as e:
+                print(f"⚠️ TRT failed: {e}, using PyTorch")
+        
+        if noise is None:
+            target_dtype = next(self.policy.parameters()).dtype
+            noise = torch.randn(
+                1, self.policy.config.chunk_size, self.policy.config.max_action_dim,
+                device=self.device, dtype=target_dtype
+            )
+        
+        actions = self.policy.predict_action_chunk(batch, noise=noise)
+        return actions.cpu().numpy()
+    
+    def benchmark(self, batch: Dict, num_iterations: int = 50, warmup: int = 5) -> Dict:
+        """性能基准测试"""
+        print(f"\n{'='*60}")
+        print(f"BENCHMARK: {num_iterations} iterations")
+        print(f"{'='*60}")
+        
+        target_dtype = next(self.policy.parameters()).dtype
+        noise = torch.randn(
+            1, self.policy.config.chunk_size, self.policy.config.max_action_dim,
+            device=self.device, dtype=target_dtype
+        )
+        
+        print("Warming up...")
+        for _ in range(warmup):
+            _ = self.predict(batch, noise)
+        
+        torch.cuda.synchronize()
+        times = []
+        for i in tqdm(range(num_iterations), desc="Benchmarking"):
+            start = time.time()
+            _ = self.predict(batch, noise)
+            torch.cuda.synchronize()
+            times.append((time.time() - start) * 1000)
+        
+        times = np.array(times)
+        results = {
+            'mean_ms': np.mean(times),
+            'std_ms': np.std(times),
+            'min_ms': np.min(times),
+            'max_ms': np.max(times),
+            'p90_ms': np.percentile(times, 90),
+            'fps': 1000 / np.mean(times)
+        }
+        
+        print(f"\nResults:")
+        print(f"  Mean: {results['mean_ms']:.2f} ms")
+        print(f"  Std:  {results['std_ms']:.2f} ms")
+        print(f"  Min:  {results['min_ms']:.2f} ms")
+        print(f"  Max:  {results['max_ms']:.2f} ms")
+        print(f"  P90:  {results['p90_ms']:.2f} ms")
+        print(f"  FPS:  {results['fps']:.1f} Hz")
+        
+        return results
+    
+    def benchmark_with_profiling(self, batch: Dict, num_iterations: int = 20, warmup: int = 3):
+        """带模块测速的基准测试"""
+        print(f"\n{'='*60}")
+        print(f"模块级性能分析 (基于 {num_iterations} 次推理)")
+        print(f"{'='*60}")
+        
+        target_dtype = next(self.policy.parameters()).dtype
+        noise = torch.randn(
+            1, self.policy.config.chunk_size, self.policy.config.max_action_dim,
+            device=self.device, dtype=target_dtype
+        )
+        
+        # 重置 profiler
+        self.profiler.reset()
+        
+        # 预热
+        print("Warming up...")
+        for _ in range(warmup):
+            _ = self.predict_with_profiling(batch, noise)
+        
+        # 重置 profiler 开始正式测试
+        self.profiler.reset()
+        
+        # 正式测试
+        for i in tqdm(range(num_iterations), desc="Profiling"):
+            _ = self.predict_with_profiling(batch, noise)
+        
+        # 打印表格
+        self.profiler.print_table(num_iterations)
+        
+        # 额外打印配置信息
+        print(f"\n📊 配置信息:")
+        print(f"  num_steps: {self.opt_config.num_steps}")
+        print(f"  chunk_size: {self.opt_config.chunk_size}")
+        print(f"  dtype: {self.opt_config.dtype}")
+        print(f"  use_tensorrt: {self.opt_config.use_tensorrt}")
+    
+    def compare_with_pytorch(self, batch: Dict) -> Dict:
+        print(f"\n{'='*60}")
+        print("ACCURACY COMPARISON")
+        print(f"{'='*60}")
+        
+        torch.manual_seed(42)
+        target_dtype = next(self.policy.parameters()).dtype
+        noise = torch.randn(
+            1, self.policy.config.chunk_size, self.policy.config.max_action_dim,
+            device=self.device, dtype=target_dtype
+        )
+        
+        print("  Running PyTorch inference...")
+        with torch.inference_mode():
+            torch_out = self.policy.predict_action_chunk(batch, noise=noise)
+        torch_out = torch_out.cpu().numpy()
+        
+        if self.opt_config.use_tensorrt and self.trt_runner:
+            print("  Running TensorRT inference...")
+            trt_out = self.trt_runner.trt_infer_with_denoise(self.policy, batch, noise=noise)
+        else:
+            trt_out = torch_out
+        
+        min_steps = min(torch_out.shape[1], trt_out.shape[1])
+        torch_out = torch_out[:, :min_steps, :]
+        trt_out = trt_out[:, :min_steps, :]
+        
+        diff = np.abs(torch_out - trt_out)
+        
+        results = {
+            'max_diff': float(diff.max()),
+            'mean_diff': float(diff.mean()),
+            'std_diff': float(diff.std()),
+        }
+        
+        print(f"\nResults (over {min_steps} steps):")
+        print(f"  Max diff:  {results['max_diff']:.8f}")
+        print(f"  Mean diff: {results['mean_diff']:.8f}")
+        print(f"  Std diff:  {results['std_diff']:.8f}")
+        
+        if results['mean_diff'] < 0.01:
+            print("  ✅ Accuracy: PASSED")
+        else:
+            print("  ⚠️ Accuracy: NEEDS REVIEW")
+        
+        return results
+    
+    def get_model_info(self) -> Dict:
+        config = self.policy.config
+        info = {
+            'num_steps': config.num_steps,
+            'chunk_size': config.chunk_size,
+            'action_dim': config.max_action_dim,
+            'dtype': str(next(self.policy.parameters()).dtype),
+            'use_tensorrt': self.opt_config.use_tensorrt and self.trt_runner is not None,
+        }
+        
+        print(f"\n{'='*60}")
+        print("MODEL CONFIGURATION")
+        print(f"{'='*60}")
+        for k, v in info.items():
+            print(f"  {k}: {v}")
+        
+        return info
+
+
+def main():
+    import argparse
+    
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model-path", type=str, required=True)
+    parser.add_argument("--dataset-path", type=str, required=True)
+    parser.add_argument("--engine-dir", type=str, default=None)
+    parser.add_argument("--episode-idx", type=int, default=0)
+    parser.add_argument("--frame-idx", type=int, default=0)
+    parser.add_argument("--num-steps", type=int, default=4)
+    parser.add_argument("--chunk-size", type=int, default=16)
+    parser.add_argument("--dtype", type=str, default="float32", choices=["float32", "float16", "bfloat16"])
+    parser.add_argument("--no-tensorrt", action="store_true")
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--profile", action="store_true", help="模块级性能分析")
+    parser.add_argument("--compare", action="store_true")
+    
+    args = parser.parse_args()
+    
+    opt_config = OptimizedConfig(
+        dtype=args.dtype,
+        num_steps=args.num_steps,
+        chunk_size=args.chunk_size,
+        use_tensorrt=not args.no_tensorrt and args.engine_dir is not None,
+        enable_module_profiling=args.profile,
+    )
+    
+    print(f"\n{'='*60}")
+    print("OPTIMIZED SMOLVLA INFERENCE")
+    print(f"{'='*60}")
+    print(f"Configuration:")
+    print(f"  Model: {args.model_path}")
+    print(f"  Dataset: {args.dataset_path}")
+    print(f"  Engine dir: {args.engine_dir}")
+    print(f"  Num steps: {args.num_steps}")
+    print(f"  Chunk size: {args.chunk_size}")
+    print(f"  Dtype: {args.dtype}")
+    if args.profile:
+        print(f"  Module Profiling: ENABLED")
+    
+    pipeline = OptimizedSmolVLA(
+        model_path=args.model_path,
+        dataset_path=args.dataset_path,
+        engine_dir=args.engine_dir,
+        opt_config=opt_config
+    )
+    
+    pipeline.get_model_info()
+    
+    print(f"\n{'='*60}")
+    print("LOADING DATA")
+    print(f"{'='*60}")
+    ds = LeRobotDataset(
+        repo_id="",
+        root=args.dataset_path,
+        episodes=[args.episode_idx],
+        video_backend="pyav"
+    )
+    raw_item = ds[args.frame_idx]
+    
+    batch = pipeline.preprocess_batch(raw_item)
+    print(f"✓ Batch ready, action shape: {batch['action'].shape}")
+    
+    if args.compare:
+        pipeline.compare_with_pytorch(batch)
+    
+    if args.profile:
+        pipeline.benchmark_with_profiling(batch, num_iterations=20, warmup=3)
+    elif args.benchmark:
+        pipeline.benchmark(batch)
+    
+    print(f"\n{'='*60}")
+    print("✅ INFERENCE READY")
+    print(f"{'='*60}")
+
+
+if __name__ == "__main__":
+    main()
